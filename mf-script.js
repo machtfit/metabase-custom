@@ -2,16 +2,6 @@
 
 /**********************************************************
  * 
- *  Delete Metabase footer when page is embedded
- *  Nov 2025 - Mathias Nitzsche
- * 
- **********************************************************/
-function deletePoweredByMatabaseInEmbeddings() {
-    document.querySelector('footer[data-testid="embedding-footer"]').remove();
-}
-
-/**********************************************************
- * 
  *  Dynamically add the external stylesheet link to the <head>
  *  Nov 2024 - Mathias Nitzsche
  * 
@@ -30,18 +20,27 @@ function addMachtfitCss() {
  *  Nov 2024 - Jonathan Fiebelkorn
  * 
  **********************************************************/
-function setUserIdCookie() {
-    if (window.Metabase.store.getState().currentUser === null) {
-        setTimeout(setUserIdCookie, 1000);
+let userIdCookieDone = false;
+async function setUserIdCookie() {
+    // Embedded and public pages have no logged-in user, and the login page has none yet
+    if (userIdCookieDone || /^\/(embed|public|auth)\//.test(window.location.pathname)) {
         return;
     }
-    const cookieValue = window.Metabase.store.getState().currentUser.id
-    const cookieName = "mb_uid";
-    const daysUntilExpire = 365; // Cookie expires in  1 Year
-    const d = new Date();
-    d.setTime(d.getTime() + (daysUntilExpire * 24 * 60 * 60 * 1000));
-    const expires = "expires=" + d.toUTCString();
-    document.cookie = `${cookieName}=${cookieValue};${expires};path=/`;
+    userIdCookieDone = true;
+    try {
+        // Ask the API: where the page keeps the user internally changes between Metabase versions
+        const response = await fetch('/api/user/current');
+        const user = response.ok ? await response.json() : null;
+        if (!user || !Number.isInteger(user.id)) {
+            userIdCookieDone = false; // not logged in yet, try again on the next URL change
+            return;
+        }
+        const secondsUntilExpire = 365 * 24 * 60 * 60; // Cookie expires in 1 Year
+        document.cookie = `mb_uid=${user.id};max-age=${secondsUntilExpire};path=/`;
+    } catch (error) {
+        userIdCookieDone = false;
+        console.warn('mf-script: could not set mb_uid', error);
+    }
 }
 
 /**********************************************************
@@ -58,7 +57,11 @@ function checkAndDisplayNotice() {
     if (regex.test(window.location.href)) {
         // Insert the notice within the header
         const targetElement = document.querySelector("header > div > div");
-        if (targetElement && !document.querySelector('.mf-notice')) {
+        if (!targetElement) {
+            setTimeout(checkAndDisplayNotice, 500); // the header is not drawn yet
+            return;
+        }
+        if (!document.querySelector('.mf-notice')) {
             // Create the notice div and set HTML content directly
             const noticeElement = document.createElement('div');
             noticeElement.className = 'mf-notice';
@@ -85,7 +88,9 @@ function checkAndDisplayNotice() {
  *  Nov 2024 - Mathias Nitzsche, Jonathan Fiebelkorn
  * 
  **********************************************************/
-function registerUrlChangeListener(urlChangeListenerFunction) {
+function registerUrlChangeListener(listener) {
+    const urlChangeListenerFunction = () => runStep(listener);
+
     // Add event listeners for URL changes (SPA behavior)
     window.addEventListener('popstate', urlChangeListenerFunction);
 
@@ -129,39 +134,43 @@ function registerMarkdownLinkConverter() {
     function convertMarkdownLinks(root = document) {
         const regex = /\[([a-zA-Z0-9äöüÄÖÜßéèê \-']+)\]\((https?:\/\/[^\s)]+)\)/g;
 
+        function linkify(node) {
+            const text = node.nodeValue;
+            const matches = [...text.matchAll(regex)];
+            const parent = node.parentElement;
+
+            // Never touch text that somebody is editing, or that already is a link
+            if (matches.length === 0 || !parent || parent.isContentEditable
+                || parent.closest('a, textarea, script, style, .cm-editor, div[data-testid="native-query-editor-container"]')
+            ) {
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+            let position = 0;
+            matches.forEach((match) => {
+                fragment.append(text.slice(position, match.index));
+                const link = document.createElement('a');
+                link.href = match[2];
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.className = 'customer_markdown_links';
+                link.textContent = match[1];
+                fragment.append(link);
+                position = match.index + match[0].length;
+            });
+            fragment.append(text.slice(position));
+
+            // Keep the emptied text node: Metabase still holds a reference to it and may remove it later
+            parent.insertBefore(fragment, node);
+            node.nodeValue = '';
+        }
+
         function processNode(node) {
             if (node.nodeType === Node.TEXT_NODE) {
-                let parent = node.parentNode;
-
-                console.log (node.parentNode);
-                
-                // Ignore input and textarea fields
-                if (parent. tagName === "TEXTAREA"
-                    || parent.tagName === "INPUT"
-                    || parent.closest('div[data-testid="native-query-editor-container"]')
-                ) {
-                    return;
-                }
-
-                let newContent = node.nodeValue;
-                if (regex.test(newContent)) {
-                    const tempDiv = document.createElement("div");
-                    tempDiv.innerHTML = newContent.replace(
-                        regex,
-                        `<a href="$2" target="_blank" rel="noopener noreferrer" class="customer_markdown_links">$1</a>`
-                    );
-
-                    // Replace text node with new HTML
-                    while (tempDiv.firstChild) {
-                        parent.insertBefore(tempDiv.firstChild, node);
-                    }
-                    parent.removeChild(node);
-                }
-            } else if (node.nodeType === Node.ELEMENT_NODE) {
-                // Skip inputs and textareas entirely
-                if (node.tagName !== "TEXTAREA" && node.tagName !== "INPUT") {
-                    node.childNodes.forEach(processNode);
-                }
+                linkify(node);
+            } else if (node.nodeType === Node.ELEMENT_NODE && node.tagName !== "TEXTAREA" && node.tagName !== "INPUT") {
+                [...node.childNodes].forEach(processNode);
             }
         }
 
@@ -203,17 +212,27 @@ function registerMarkdownLinkConverter() {
  *  Execute on page load
  * 
  **********************************************************/
-function initOnPageLoad() {
-    addMachtfitCss();
-    setUserIdCookie();
-    checkAndDisplayNotice();
-    registerFilterHoverHack();
-    registerUrlChangeListener(() => {
-        checkAndDisplayNotice();
-    });
+// One failing step must not stop the others
+function runStep(step) {
+    try {
+        step();
+    } catch (error) {
+        console.warn('mf-script: step failed', error);
+    }
+}
 
-    registerMarkdownLinkConverter();
-    deletePoweredByMatabaseInEmbeddings();
+function initOnPageLoad() {
+    [
+        addMachtfitCss,
+        setUserIdCookie,
+        checkAndDisplayNotice,
+        registerFilterHoverHack,
+        () => registerUrlChangeListener(() => {
+            setUserIdCookie();
+            checkAndDisplayNotice();
+        }),
+        registerMarkdownLinkConverter,
+    ].forEach(runStep);
 }
 
 // Check the URL when the page loads
